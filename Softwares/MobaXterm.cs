@@ -50,7 +50,7 @@ namespace MobaXtermPasswordRecovery.Softwares
             StringBuilder sessionPBuilder = new StringBuilder(SessionP);
             if (sessionPBuilder.Length == 0)
             {
-                throw new InvalidDataException("配置检查｜缺少 SessionP，旧版处理流程无法开始。");
+                throw new InvalidDataException(AppStrings.DiagMissingSessionP);
             }
             while (sessionPBuilder.Length < 20)
             {
@@ -128,7 +128,7 @@ namespace MobaXtermPasswordRecovery.Softwares
             // 将 base64 字符串解码转换为字节数组
             byte[] MasterPasswordBytes = DecodeBase64(
                 Sesspass.MasterPassword,
-                "密钥数据检查｜当前 Windows 用户对应的保护数据"
+                AppStrings.DiagMasterKeyDataDesc
             );
 
             // 将 DPAPI 前缀和 MasterPassword 拼接出完整的加密数据
@@ -155,7 +155,7 @@ namespace MobaXtermPasswordRecovery.Softwares
             catch (CryptographicException exception)
             {
                 throw new InvalidDataException(
-                    "Windows 解锁｜DPAPI 无法访问保护数据。请确认使用保存时的电脑、Windows 用户及原配置。",
+                    AppStrings.DiagDpapiUnlockFailed,
                     exception
                 );
             }
@@ -164,10 +164,10 @@ namespace MobaXtermPasswordRecovery.Softwares
             string temp2 = Encoding.UTF8.GetString(temp);
 
             // 将解密后的 base64 字符串解码转换为字节数组
-            byte[] output = DecodeBase64(temp2, "密钥数据检查｜Windows 解锁返回的数据");
+            byte[] output = DecodeBase64(temp2, AppStrings.DiagDpapiReturnedDataDesc);
             if (output.Length < 32)
             {
-                throw new InvalidDataException("密钥数据检查｜Windows 解锁成功，但返回的密钥数据长度不足。");
+                throw new InvalidDataException(AppStrings.DiagMasterKeyTooShort);
             }
 
             // 提取 AES 密钥。
@@ -186,7 +186,7 @@ namespace MobaXtermPasswordRecovery.Softwares
                 // Rijndael uses the first 16 characters of that field as its IV.
                 const string alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/";
                 if (ciphertext.Length <= 20 || ciphertext.Substring(2, 18).Any(c => !alphabet.Contains(c)))
-                    throw new InvalidDataException("记录格式检查｜新版记录头不符合预期格式。");
+                    throw new InvalidDataException(AppStrings.DiagNewHeaderInvalid);
                 iv = Encoding.ASCII.GetBytes(ciphertext.Substring(2, 16));
                 ciphertext = ciphertext.Substring(20);
             }
@@ -196,7 +196,7 @@ namespace MobaXtermPasswordRecovery.Softwares
             }
 
             // AES 解密，获取到明文密码。
-            byte[] cipherBytes = DecodeBase64(ciphertext, "记录格式检查｜会话密文");
+            byte[] cipherBytes = DecodeBase64(ciphertext, AppStrings.DiagSessionCiphertextDesc);
             string plaintext = AES.Decrypt(cipherBytes, aeskey, iv);
             return plaintext;
         }
@@ -205,7 +205,7 @@ namespace MobaXtermPasswordRecovery.Softwares
         {
             if (string.IsNullOrWhiteSpace(value))
             {
-                throw new InvalidDataException($"{description}为空。");
+                throw new InvalidDataException(AppStrings.DiagValueEmpty(description));
             }
 
             try
@@ -214,7 +214,7 @@ namespace MobaXtermPasswordRecovery.Softwares
             }
             catch (FormatException exception)
             {
-                throw new InvalidDataException($"{description}不是有效的 Base64 格式。", exception);
+                throw new InvalidDataException(AppStrings.DiagInvalidBase64(description), exception);
             }
         }
 
@@ -343,7 +343,7 @@ namespace MobaXtermPasswordRecovery.Softwares
                 }
                 catch (Exception exception)
                 {
-                    Logger.Info($"INI 读取｜无法读取或解析配置（{exception.GetType().Name}）。", label: "[-]");
+                    Logger.Info(AppStrings.DiagIniReadFailed(exception.GetType().Name), label: "[-]");
                     return;
                 }
                 KeyDataCollection? miscSection = FindSection(data, "Misc");
@@ -355,11 +355,11 @@ namespace MobaXtermPasswordRecovery.Softwares
                 bool hasSesspassSection = sesspassSection != null;
                 Sesspass.MasterPassword = FindKeyValue(sesspassSection, Sesspass.UserPrincipalName);
                 string protectionStatus = !hasSesspassSection
-                    ? "无 [Sesspass] 节"
+                    ? AppStrings.DiagNoSesspassSection
                     : string.IsNullOrWhiteSpace(Sesspass.MasterPassword)
-                        ? "[Sesspass] 无当前 Windows 用户及电脑对应的非空条目"
-                        : "找到当前 Windows 用户及电脑对应的保护条目";
-                Logger.Info($"INI 读取成功｜SessionP：{(string.IsNullOrWhiteSpace(SessionP) ? "缺失或为空" : "已读取")}；{protectionStatus}。");
+                        ? AppStrings.DiagSesspassNoMatch
+                        : AppStrings.DiagSesspassMatched;
+                Logger.Info(AppStrings.DiagIniReadSuccess(!string.IsNullOrWhiteSpace(SessionP), protectionStatus));
                 KeyDataCollection? credentialsSection = FindSection(data, "Credentials");
                 if (credentialsSection != null)
                 {
@@ -397,24 +397,24 @@ namespace MobaXtermPasswordRecovery.Softwares
             bool isCredential = true
         )
         {
-            string recordType = isCredential ? "凭据记录" : "会话记录";
-            string route = "尚未选择";
+            string recordType = isCredential ? AppStrings.DiagRecordTypeCredential : AppStrings.DiagRecordTypeSession;
+            string route = AppStrings.DiagRouteNotSelected;
             try
             {
                 bool hasMasterPassword = !string.IsNullOrWhiteSpace(Sesspass.MasterPassword);
                 bool isNewFormat = ciphertext.StartsWith("_@", StringComparison.Ordinal);
-                route = isNewFormat ? "新版 _@" : hasMasterPassword ? "旧版 Master Password" : "旧版无匹配 Master Password";
+                route = isNewFormat ? AppStrings.DiagRouteNewFormat : hasMasterPassword ? AppStrings.DiagRouteLegacyMaster : AppStrings.DiagRouteLegacyNoMaster;
                 if (string.IsNullOrWhiteSpace(ciphertext))
                 {
-                    throw new InvalidDataException("记录格式检查｜记录的密文字段为空。");
+                    throw new InvalidDataException(AppStrings.DiagCiphertextEmpty);
                 }
                 if (isNewFormat && !hasMasterPassword)
                 {
-                    throw new InvalidDataException("保护条目检查｜缺少当前 Windows 用户及电脑对应的 Master Password 数据。");
+                    throw new InvalidDataException(AppStrings.DiagNewFormatMissingMaster);
                 }
                 if (hasMasterPassword && !isNewFormat && !IsValidBase64(ciphertext))
                 {
-                    throw new InvalidDataException("记录格式检查｜找到 Master Password 保护条目，但此记录不是有效的 Base64。");
+                    throw new InvalidDataException(AppStrings.DiagMasterCiphertextInvalidBase64);
                 }
                 string plaintext = hasMasterPassword
                     ? decryptWithMasterPassword(ciphertext)
@@ -422,15 +422,15 @@ namespace MobaXtermPasswordRecovery.Softwares
 
                 if (plaintext.Length == 0)
                 {
-                    throw new InvalidDataException("结果校验｜所选流程返回空结果。");
+                    throw new InvalidDataException(AppStrings.DiagOutputEmpty);
                 }
                 if (plaintext.Any(char.IsControl))
                 {
-                    throw new InvalidDataException("结果校验｜输出含控制字符，无法确认密码正确。");
+                    throw new InvalidDataException(AppStrings.DiagOutputControlChars);
                 }
                 if (plaintext.Contains('\uFFFD'))
                 {
-                    throw new InvalidDataException("结果校验｜输出含乱码替代符，无法确认密码正确。");
+                    throw new InvalidDataException(AppStrings.DiagOutputReplacementChar);
                 }
 
                 if (isCredential)
@@ -447,15 +447,15 @@ namespace MobaXtermPasswordRecovery.Softwares
             }
             catch (InvalidDataException exception)
             {
-                Logger.Info($"{recordType}跳过（{route}）｜{exception.Message}", label: "[-]");
+                Logger.Info(AppStrings.DiagRecordSkipped(recordType, route, exception.Message), label: "[-]");
             }
             catch (DecoderFallbackException)
             {
-                Logger.Info($"{recordType}跳过（{route}）｜文本解码｜输出不是有效的 UTF-8。", label: "[-]");
+                Logger.Info(AppStrings.DiagRecordSkippedUtf8(recordType, route), label: "[-]");
             }
             catch (Exception exception)
             {
-                Logger.Info($"{recordType}跳过（{route}）｜记录处理｜发生 {exception.GetType().Name}。", label: "[-]");
+                Logger.Info(AppStrings.DiagRecordSkippedException(recordType, route, exception.GetType().Name), label: "[-]");
             }
         }
 
@@ -538,7 +538,7 @@ namespace MobaXtermPasswordRecovery.Softwares
                 // 当注册表没有 SessionP，且没有有效的 ini 配置文件的时候，判定电脑中没有该软件。
                 if (string.IsNullOrWhiteSpace(SessionP) && !File.Exists(tempIniPath))
                 {
-                    Logger.Info("MobaXterm does not exist on this machine.", label: "[x]");
+                    Logger.Info(AppStrings.DiagMobaNotFound, label: "[x]");
                     return false;
                 }
                 else if (File.Exists(tempIniPath))

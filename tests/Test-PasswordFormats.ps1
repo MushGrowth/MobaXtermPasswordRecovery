@@ -164,5 +164,153 @@ try {
     if (Test-Path -LiteralPath $detectRoot) { Remove-Item -LiteralPath $detectRoot -Recurse -Force }
 }
 
+# Synthetic i18n catalog, preference parsing, bilingual diagnostics, and WinForms layout tests
+$appStringsType = $assembly.GetType('MobaXtermPasswordRecovery.Utils.AppStrings')
+$appLanguageType = $assembly.GetType('MobaXtermPasswordRecovery.Utils.AppLanguage')
+$zhEnum = [Enum]::Parse($appLanguageType, 'ZhCn')
+$enEnum = [Enum]::Parse($appLanguageType, 'EnUs')
+
+$getCatalog = $appStringsType.GetMethod('GetStaticCatalog', [Reflection.BindingFlags]'Static,NonPublic')
+$zhCatalog = $getCatalog.Invoke($null, [object[]]@($zhEnum))
+$enCatalog = $getCatalog.Invoke($null, [object[]]@($enEnum))
+if ($zhCatalog.Count -lt 40 -or $zhCatalog.Count -ne $enCatalog.Count) {
+    throw "i18n static catalog size mismatch (zh=$($zhCatalog.Count), en=$($enCatalog.Count))."
+}
+foreach ($keyName in $zhCatalog.Keys) {
+    $zhVal = $zhCatalog[$keyName]
+    $enVal = $enCatalog[$keyName]
+    if ([string]::IsNullOrWhiteSpace($zhVal) -or [string]::IsNullOrWhiteSpace($enVal)) {
+        throw "Empty i18n string for key $keyName."
+    }
+    if ($zhVal -ceq $enVal) {
+        throw "Untranslated i18n key detected: $keyName"
+    }
+}
+$passed++
+
+$parseLang = $appStringsType.GetMethod('ParseLanguageCode', [Reflection.BindingFlags]'Static,NonPublic')
+if ($parseLang.Invoke($null, [object[]]@('en-US', $zhEnum)) -ne $enEnum) { throw 'ParseLanguageCode en-US failed.' }
+if ($parseLang.Invoke($null, [object[]]@('zh-CN', $enEnum)) -ne $zhEnum) { throw 'ParseLanguageCode zh-CN failed.' }
+if ($parseLang.Invoke($null, [object[]]@('unknown', $enEnum)) -ne $enEnum) { throw 'ParseLanguageCode fallback failed.' }
+$passed++
+
+# Verify bilingual diagnostics in MobaXterm.Run (English mode)
+$currentLangProp = $appStringsType.GetProperty('CurrentLanguage', [Reflection.BindingFlags]'Static,Public')
+$savedLang = $currentLangProp.GetValue($null)
+$tempEnIni = [IO.Path]::Combine([IO.Path]::GetTempPath(), "moba-synth-en-$([Guid]::NewGuid().ToString('N')).ini")
+try {
+    $currentLangProp.SetValue($null, $enEnum)
+    @(
+        '[Misc]'
+        "SessionP=$sessionP"
+        '[Sesspass]'
+        "$principalCaseVariant=$strippedMaster"
+        '[Passwords]'
+        "en-test@demo=$oldPassCt"
+    ) | Set-Content -LiteralPath $tempEnIni -Encoding UTF8
+
+    $enCaptured = [Collections.Generic.List[string]]::new()
+    $enHandler = [Action[string]]{ param($line) $enCaptured.Add($line) }
+    $loggerType.GetEvent('MessageLogged').AddEventHandler($null, $enHandler)
+    try {
+        $loggerType.GetMethod('Initialize').Invoke($null, [object[]]@($false, $null))
+        $instEn = [Activator]::CreateInstance($mobaType)
+        $mobaType.GetMethod('Run').Invoke($instEn, [object[]]@(,[string[]]@($tempEnIni)))
+    } finally {
+        $loggerType.GetEvent('MessageLogged').RemoveEventHandler($null, $enHandler)
+    }
+
+    if (-not ($enCaptured | Where-Object { $_ -like '*INI loaded | SessionP: present; found protected entry*' })) {
+        throw 'English diagnostic line was not produced in EnUs mode.'
+    }
+    if (-not ($enCaptured | Where-Object { $_ -like "*Password: $oldPassPlain" })) {
+        throw 'English mode recovery did not recover expected password.'
+    }
+    $passed++
+} finally {
+    $currentLangProp.SetValue($null, $savedLang)
+    if (Test-Path -LiteralPath $tempEnIni) { Remove-Item -LiteralPath $tempEnIni -Force }
+}
+
+# Verify MainForm runtime switching and layout geometry (no overlap, no right-edge clipping)
+$formCheckScript = {
+    param($mainFormType, $zhEnum, $enEnum)
+    $form = [Activator]::CreateInstance($mainFormType)
+    try {
+        $form.CreateControl()
+        $setLang = $mainFormType.GetMethod('SetLanguageForTesting', [Reflection.BindingFlags]'Instance,NonPublic')
+
+        foreach ($pair in @(
+            @{ Lang = $zhEnum; Title = 'MobaXterm 密码恢复工具'; Recover = '开始恢复'; Detect = '自动查找'; NoRun = '尚未执行恢复。'; Ready = '就绪' },
+            @{ Lang = $enEnum; Title = 'MobaXterm Password Recovery'; Recover = 'Start Recovery'; Detect = 'Auto-Detect'; NoRun = 'No recovery has been run yet.'; Ready = 'Ready' },
+            @{ Lang = $zhEnum; Title = 'MobaXterm 密码恢复工具'; Recover = '开始恢复'; Detect = '自动查找'; NoRun = '尚未执行恢复。'; Ready = '就绪' }
+        )) {
+            $setLang.Invoke($form, [object[]]@($pair.Lang))
+            $form.PerformLayout()
+
+            if ($form.Text -cne $pair.Title) { throw "Window title mismatch for $($pair.Lang): $($form.Text)" }
+
+            $recoverBtn = $mainFormType.GetField('_recoverButton', [Reflection.BindingFlags]'Instance,NonPublic').GetValue($form)
+            $detectBtn = $mainFormType.GetField('_detectButton', [Reflection.BindingFlags]'Instance,NonPublic').GetValue($form)
+            $browseBtn = $mainFormType.GetField('_browseButton', [Reflection.BindingFlags]'Instance,NonPublic').GetValue($form)
+            $resultBox = $mainFormType.GetField('_resultTextBox', [Reflection.BindingFlags]'Instance,NonPublic').GetValue($form)
+            $statusLbl = $mainFormType.GetField('_statusLabel', [Reflection.BindingFlags]'Instance,NonPublic').GetValue($form)
+            $safetyLbl = $mainFormType.GetField('_safetyLabel', [Reflection.BindingFlags]'Instance,NonPublic').GetValue($form)
+            $copyBtn = $mainFormType.GetField('_copyButton', [Reflection.BindingFlags]'Instance,NonPublic').GetValue($form)
+            $clearBtn = $mainFormType.GetField('_clearButton', [Reflection.BindingFlags]'Instance,NonPublic').GetValue($form)
+            $langCombo = $mainFormType.GetField('_languageComboBox', [Reflection.BindingFlags]'Instance,NonPublic').GetValue($form)
+
+            if ($recoverBtn.Text -cne $pair.Recover) { throw "Recover button text mismatch: $($recoverBtn.Text)" }
+            if ($detectBtn.Text -cne $pair.Detect) { throw "Detect button text mismatch: $($detectBtn.Text)" }
+            if ($resultBox.Text.Trim() -cne $pair.NoRun) { throw "Initial result text mismatch: $($resultBox.Text)" }
+            if ($statusLbl.Text -cne $pair.Ready) { throw "Status text mismatch: $($statusLbl.Text)" }
+
+            $expectedIndex = if ($pair.Lang -eq $enEnum) { 1 } else { 0 }
+            if ($langCombo.SelectedIndex -ne $expectedIndex) {
+                throw "Language ComboBox index mismatch: $($langCombo.SelectedIndex)"
+            }
+
+            # Verify toolbar buttons and source buttons do not overlap and stay within parent width
+            $toolbar = $recoverBtn.Parent
+            foreach ($btn in @($recoverBtn, $copyBtn, $clearBtn)) {
+                if ($btn.Width -le 0 -or $btn.Height -le 0) { throw "Control has zero size: $($btn.Text)" }
+                if ($btn.Right -gt $toolbar.ClientSize.Width + 2) {
+                    throw "Control clipped past toolbar width in $($pair.Lang): $($btn.Text) ($($btn.Right) > $($toolbar.ClientSize.Width))"
+                }
+            }
+            if ($browseBtn.Bounds.IntersectsWith($detectBtn.Bounds)) {
+                throw "Browse and Auto-Detect buttons overlap in $($pair.Lang)."
+            }
+            if ($statusLbl.Bounds.IntersectsWith($safetyLbl.Bounds)) {
+                throw "Footer status and safety labels overlap in $($pair.Lang)."
+            }
+        }
+    } finally {
+        $form.Dispose()
+    }
+}
+
+if ([Threading.Thread]::CurrentThread.GetApartmentState() -eq [Threading.ApartmentState]::STA) {
+    & $formCheckScript $mainFormType $zhEnum $enEnum
+} else {
+    $rs = [RunspaceFactory]::CreateRunspace()
+    $rs.ApartmentState = [Threading.ApartmentState]::STA
+    $rs.ThreadOptions = [Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+    $rs.Open()
+    try {
+        $ps = [PowerShell]::Create()
+        $ps.Runspace = $rs
+        $null = $ps.AddScript($formCheckScript).AddArgument($mainFormType).AddArgument($zhEnum).AddArgument($enEnum)
+        $null = $ps.Invoke()
+        if ($ps.HadErrors) {
+            throw ($ps.Streams.Error[0].Exception)
+        }
+    } finally {
+        $rs.Close()
+        $rs.Dispose()
+    }
+}
+$passed++
+
 $aes.Dispose()
 "Synthetic tests passed: $passed"
