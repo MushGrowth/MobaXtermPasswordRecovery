@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32;
 using MobaXtermPasswordRecovery.Softwares;
 using MobaXtermPasswordRecovery.Utils;
 
@@ -264,17 +266,43 @@ internal sealed class MainForm : Form
         _statusLabel.Text = "已找到配置文件";
     }
 
+    private const uint ProcessQueryLimitedInformation = 0x1000;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, int processId);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(
+        IntPtr processHandle,
+        int flags,
+        StringBuilder exeName,
+        ref int size
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
     private static string? DetectIniPath()
     {
+        int currentPid = Environment.ProcessId;
         foreach (Process process in Process.GetProcesses())
         {
             try
             {
-                string? executablePath = process.MainModule?.FileName;
                 if (
-                    process.ProcessName.Contains("MobaXterm", StringComparison.OrdinalIgnoreCase)
-                    && !string.IsNullOrWhiteSpace(executablePath)
+                    process.Id == currentPid
+                    || !process.ProcessName.StartsWith("MobaXterm", StringComparison.OrdinalIgnoreCase)
+                    || process.ProcessName.StartsWith(
+                        "MobaXtermPasswordRecovery",
+                        StringComparison.OrdinalIgnoreCase
+                    )
                 )
+                {
+                    continue;
+                }
+
+                string? executablePath = TryGetProcessExecutablePath(process);
+                if (IsMobaXtermExecutablePath(executablePath))
                 {
                     string candidate = Path.Combine(
                         Path.GetDirectoryName(executablePath)!,
@@ -288,7 +316,7 @@ internal sealed class MainForm : Form
             }
             catch
             {
-                // Some processes do not allow querying MainModule.
+                // Some processes do not allow querying process metadata.
             }
             finally
             {
@@ -296,7 +324,7 @@ internal sealed class MainForm : Form
             }
         }
 
-        string[] candidates =
+        string[] standardCandidates =
         {
             Path.Combine(AppContext.BaseDirectory, "MobaXterm.ini"),
             Path.Combine(
@@ -304,8 +332,175 @@ internal sealed class MainForm : Form
                 "MobaXterm",
                 "MobaXterm.ini"
             ),
+            Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                "Documents",
+                "MobaXterm",
+                "MobaXterm.ini"
+            ),
+            Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "MobaXterm",
+                "MobaXterm.ini"
+            ),
+            Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MobaXterm",
+                "MobaXterm.ini"
+            ),
         };
-        return candidates.FirstOrDefault(File.Exists);
+        string? standardHit = standardCandidates.FirstOrDefault(File.Exists);
+        if (standardHit is not null)
+        {
+            return standardHit;
+        }
+
+        return SelectIniFromExecutableHistory(GetRecordedExecutableEntries());
+    }
+
+    private static string? TryGetProcessExecutablePath(Process process)
+    {
+        try
+        {
+            string? path = process.MainModule?.FileName;
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                return path;
+            }
+        }
+        catch
+        {
+            // Fall back to QueryFullProcessImageName for elevated or 32/64-bit processes.
+        }
+
+        IntPtr handle = OpenProcess(ProcessQueryLimitedInformation, false, process.Id);
+        if (handle == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            int capacity = 1024;
+            var buffer = new StringBuilder(capacity);
+            return QueryFullProcessImageName(handle, 0, buffer, ref capacity)
+                ? buffer.ToString(0, capacity)
+                : null;
+        }
+        finally
+        {
+            CloseHandle(handle);
+        }
+    }
+
+    private static IEnumerable<string> GetRecordedExecutableEntries()
+    {
+        string[] registrySubKeys =
+        {
+            @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store",
+            @"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache",
+        };
+
+        var entries = new List<string>();
+        foreach (string subKeyPath in registrySubKeys)
+        {
+            try
+            {
+                using RegistryKey? key = Registry.CurrentUser.OpenSubKey(subKeyPath);
+                if (key is not null)
+                {
+                    entries.AddRange(key.GetValueNames());
+                }
+            }
+            catch
+            {
+                // Ignore inaccessible registry views.
+            }
+        }
+
+        return entries;
+    }
+
+    internal static string? ExtractExePathFromHistoryEntry(string? rawEntry)
+    {
+        if (string.IsNullOrWhiteSpace(rawEntry))
+        {
+            return null;
+        }
+
+        string trimmed = rawEntry.Trim().Trim('"');
+        int exeIndex = trimmed.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+        if (exeIndex < 0)
+        {
+            return null;
+        }
+
+        string candidate = trimmed[..(exeIndex + 4)];
+        return IsMobaXtermExecutablePath(candidate) ? candidate : null;
+    }
+
+    internal static bool IsMobaXtermExecutablePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path))
+        {
+            return false;
+        }
+
+        string fileName = Path.GetFileName(path);
+        if (
+            !fileName.StartsWith("MobaXterm", StringComparison.OrdinalIgnoreCase)
+            || !fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            || fileName.StartsWith("MobaXtermPasswordRecovery", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return false;
+        }
+
+        if (path.Contains(@"\AppData\Local\Temp\", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    internal static string? SelectIniFromExecutableHistory(IEnumerable<string> rawEntries)
+    {
+        var iniPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string rawEntry in rawEntries)
+        {
+            string? exePath = ExtractExePathFromHistoryEntry(rawEntry);
+            if (exePath is null)
+            {
+                continue;
+            }
+
+            string? directory = Path.GetDirectoryName(exePath);
+            if (string.IsNullOrWhiteSpace(directory))
+            {
+                continue;
+            }
+
+            string iniPath = Path.Combine(directory, "MobaXterm.ini");
+            if (File.Exists(iniPath))
+            {
+                iniPaths.Add(iniPath);
+            }
+        }
+
+        return iniPaths
+            .OrderByDescending(path =>
+            {
+                try
+                {
+                    return File.GetLastWriteTimeUtc(path);
+                }
+                catch
+                {
+                    return DateTime.MinValue;
+                }
+            })
+            .FirstOrDefault();
     }
 
     private async void RecoverButton_Click(object? sender, EventArgs e)

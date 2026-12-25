@@ -50,7 +50,7 @@ namespace MobaXtermPasswordRecovery.Softwares
             StringBuilder sessionPBuilder = new StringBuilder(SessionP);
             if (sessionPBuilder.Length == 0)
             {
-                throw new InvalidDataException("配置中缺少 SessionP，无法解密旧格式密码。");
+                throw new InvalidDataException("配置检查｜缺少 SessionP，旧版处理流程无法开始。");
             }
             while (sessionPBuilder.Length < 20)
             {
@@ -128,7 +128,7 @@ namespace MobaXtermPasswordRecovery.Softwares
             // 将 base64 字符串解码转换为字节数组
             byte[] MasterPasswordBytes = DecodeBase64(
                 Sesspass.MasterPassword,
-                "当前 Windows 用户对应的 Master Password 数据"
+                "密钥数据检查｜当前 Windows 用户对应的保护数据"
             );
 
             // 将 DPAPI 前缀和 MasterPassword 拼接出完整的加密数据
@@ -155,7 +155,7 @@ namespace MobaXtermPasswordRecovery.Softwares
             catch (CryptographicException exception)
             {
                 throw new InvalidDataException(
-                    "无法用当前 Windows 用户解锁 Master Password。请在保存密码时使用的原电脑、原 Windows 用户下运行。",
+                    "Windows 解锁｜DPAPI 无法访问保护数据。请确认使用保存时的电脑、Windows 用户及原配置。",
                     exception
                 );
             }
@@ -164,10 +164,10 @@ namespace MobaXtermPasswordRecovery.Softwares
             string temp2 = Encoding.UTF8.GetString(temp);
 
             // 将解密后的 base64 字符串解码转换为字节数组
-            byte[] output = DecodeBase64(temp2, "DPAPI 解密后的 Master Password 数据");
+            byte[] output = DecodeBase64(temp2, "密钥数据检查｜Windows 解锁返回的数据");
             if (output.Length < 32)
             {
-                throw new InvalidDataException("Master Password 数据长度不足，无法提取 AES 密钥。");
+                throw new InvalidDataException("密钥数据检查｜Windows 解锁成功，但返回的密钥数据长度不足。");
             }
 
             // 提取 AES 密钥。
@@ -186,7 +186,7 @@ namespace MobaXtermPasswordRecovery.Softwares
                 // Rijndael uses the first 16 characters of that field as its IV.
                 const string alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/";
                 if (ciphertext.Length <= 20 || ciphertext.Substring(2, 18).Any(c => !alphabet.Contains(c)))
-                    throw new InvalidDataException("新版密码记录头损坏或长度不足。");
+                    throw new InvalidDataException("记录格式检查｜新版记录头不符合预期格式。");
                 iv = Encoding.ASCII.GetBytes(ciphertext.Substring(2, 16));
                 ciphertext = ciphertext.Substring(20);
             }
@@ -196,7 +196,7 @@ namespace MobaXtermPasswordRecovery.Softwares
             }
 
             // AES 解密，获取到明文密码。
-            byte[] cipherBytes = DecodeBase64(ciphertext, "连接密码密文");
+            byte[] cipherBytes = DecodeBase64(ciphertext, "记录格式检查｜会话密文");
             string plaintext = AES.Decrypt(cipherBytes, aeskey, iv);
             return plaintext;
         }
@@ -234,6 +234,61 @@ namespace MobaXtermPasswordRecovery.Softwares
             {
                 return false;
             }
+        }
+
+        internal static IniData ParseIniFile(string iniPath)
+        {
+            IniParserConfiguration parserConfiguration = new IniParserConfiguration
+            {
+                AllowDuplicateKeys = true,
+                OverrideDuplicateKeys = true,
+            };
+            IniDataParser iniDataParser = new IniDataParser(parserConfiguration);
+            return new FileIniDataParser(iniDataParser).ReadFile(iniPath);
+        }
+
+        internal static KeyDataCollection? FindSection(IniData data, string sectionName)
+        {
+            if (data.Sections.ContainsSection(sectionName))
+            {
+                return data.Sections[sectionName];
+            }
+
+            foreach (SectionData section in data.Sections)
+            {
+                if (string.Equals(section.SectionName, sectionName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return section.Keys;
+                }
+            }
+
+            return null;
+        }
+
+        internal static string FindKeyValue(KeyDataCollection? keys, string keyName)
+        {
+            if (keys == null)
+            {
+                return string.Empty;
+            }
+
+            if (keys.ContainsKey(keyName) && !string.IsNullOrWhiteSpace(keys[keyName]))
+            {
+                return keys[keyName];
+            }
+
+            foreach (KeyData keyData in keys)
+            {
+                if (
+                    string.Equals(keyData.KeyName, keyName, StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrWhiteSpace(keyData.Value)
+                )
+                {
+                    return keyData.Value;
+                }
+            }
+
+            return string.Empty;
         }
 
         public void Run(string[] args)
@@ -281,41 +336,51 @@ namespace MobaXtermPasswordRecovery.Softwares
             else
             {
                 // 从 ini 配置文件加载数据
-                IniParserConfiguration parserConfiguration = new IniParserConfiguration
+                IniData data;
+                try
                 {
-                    AllowDuplicateKeys = true,
-                    OverrideDuplicateKeys = true,
-                };
-                IniDataParser iniDataParser = new IniDataParser(parserConfiguration);
-                IniData data = new FileIniDataParser(iniDataParser).ReadFile(IniPath);
-                SessionP = data["Misc"]["SessionP"];
-                // string MPSetAccount = data["Misc"]["MPSetAccount"];
-                // string MPSetComputer = data["Misc"]["MPSetComputer"];
+                    data = ParseIniFile(IniPath);
+                }
+                catch (Exception exception)
+                {
+                    Logger.Info($"INI 读取｜无法读取或解析配置（{exception.GetType().Name}）。", label: "[-]");
+                    return;
+                }
+                KeyDataCollection? miscSection = FindSection(data, "Misc");
+                SessionP = FindKeyValue(miscSection, "SessionP");
+                // string MPSetAccount = FindKeyValue(miscSection, "MPSetAccount");
+                // string MPSetComputer = FindKeyValue(miscSection, "MPSetComputer");
                 // Sesspass.UserPrincipalName = $"{MPSetAccount}@{MPSetComputer}";
-                Sesspass.MasterPassword = data.Sections.ContainsSection("Sesspass")
-                    ? data["Sesspass"][Sesspass.UserPrincipalName] ?? string.Empty
-                    : string.Empty;
-                if (data.Sections.ContainsSection("Credentials"))
+                KeyDataCollection? sesspassSection = FindSection(data, "Sesspass");
+                bool hasSesspassSection = sesspassSection != null;
+                Sesspass.MasterPassword = FindKeyValue(sesspassSection, Sesspass.UserPrincipalName);
+                string protectionStatus = !hasSesspassSection
+                    ? "无 [Sesspass] 节"
+                    : string.IsNullOrWhiteSpace(Sesspass.MasterPassword)
+                        ? "[Sesspass] 无当前 Windows 用户及电脑对应的非空条目"
+                        : "找到当前 Windows 用户及电脑对应的保护条目";
+                Logger.Info($"INI 读取成功｜SessionP：{(string.IsNullOrWhiteSpace(SessionP) ? "缺失或为空" : "已读取")}；{protectionStatus}。");
+                KeyDataCollection? credentialsSection = FindSection(data, "Credentials");
+                if (credentialsSection != null)
                 {
-                    KeyDataCollection Credentials = data["Credentials"];
                     Logger.Info("MobaXterm Credentials: ");
-                    foreach (KeyData keyData in Credentials)
+                    foreach (KeyData keyData in credentialsSection)
                     {
                         string name = keyData.KeyName;
                         string[] temp = keyData.Value.Split(new char[] { ':' }, 2);
 
                         // string[] temp = keyData.Value.Split([':'], 2);
                         string userName = temp[0];
-                        string ciphertext = temp[1];
+                        string ciphertext = temp.Length > 1 ? temp[1] : string.Empty;
                         output(name, userName, ciphertext);
                     }
                 }
 
-                if (data.Sections.ContainsSection("Passwords"))
+                KeyDataCollection? passwordsSection = FindSection(data, "Passwords");
+                if (passwordsSection != null)
                 {
-                    KeyDataCollection Passwords = data["Passwords"];
                     Logger.Info("MobaXterm Passwords: ");
-                    foreach (KeyData keyData in Passwords)
+                    foreach (KeyData keyData in passwordsSection)
                     {
                         string connName = keyData.KeyName;
                         string ciphertext = keyData.Value;
@@ -332,26 +397,40 @@ namespace MobaXtermPasswordRecovery.Softwares
             bool isCredential = true
         )
         {
-            string recordName = isCredential ? name : username;
+            string recordType = isCredential ? "凭据记录" : "会话记录";
+            string route = "尚未选择";
             try
             {
                 bool hasMasterPassword = !string.IsNullOrWhiteSpace(Sesspass.MasterPassword);
                 bool isNewFormat = ciphertext.StartsWith("_@", StringComparison.Ordinal);
+                route = isNewFormat ? "新版 _@" : hasMasterPassword ? "旧版 Master Password" : "旧版无匹配 Master Password";
+                if (string.IsNullOrWhiteSpace(ciphertext))
+                {
+                    throw new InvalidDataException("记录格式检查｜记录的密文字段为空。");
+                }
                 if (isNewFormat && !hasMasterPassword)
                 {
-                    throw new InvalidDataException("新版密码记录需要当前 Windows 用户对应的 Master Password 数据；请在原电脑、原 Windows 用户下运行。");
+                    throw new InvalidDataException("保护条目检查｜缺少当前 Windows 用户及电脑对应的 Master Password 数据。");
                 }
                 if (hasMasterPassword && !isNewFormat && !IsValidBase64(ciphertext))
                 {
-                    throw new InvalidDataException("Master Password 已启用，但连接密文不是有效 Base64；格式不受支持或数据损坏。");
+                    throw new InvalidDataException("记录格式检查｜找到 Master Password 保护条目，但此记录不是有效的 Base64。");
                 }
                 string plaintext = hasMasterPassword
                     ? decryptWithMasterPassword(ciphertext)
                     : decryptWithoutMasterPassword(ciphertext);
 
-                if (plaintext.Length == 0 || plaintext.Any(char.IsControl) || plaintext.Contains('\uFFFD'))
+                if (plaintext.Length == 0)
                 {
-                    throw new InvalidDataException("解密结果为空或包含异常字符，无法确认密码正确。");
+                    throw new InvalidDataException("结果校验｜所选流程返回空结果。");
+                }
+                if (plaintext.Any(char.IsControl))
+                {
+                    throw new InvalidDataException("结果校验｜输出含控制字符，无法确认密码正确。");
+                }
+                if (plaintext.Contains('\uFFFD'))
+                {
+                    throw new InvalidDataException("结果校验｜输出含乱码替代符，无法确认密码正确。");
                 }
 
                 if (isCredential)
@@ -366,12 +445,17 @@ namespace MobaXtermPasswordRecovery.Softwares
                 Logger.Info($"Password: {plaintext}", indent: true, label: "[*]");
                 Logger.Info("", label: "[*]");
             }
+            catch (InvalidDataException exception)
+            {
+                Logger.Info($"{recordType}跳过（{route}）｜{exception.Message}", label: "[-]");
+            }
+            catch (DecoderFallbackException)
+            {
+                Logger.Info($"{recordType}跳过（{route}）｜文本解码｜输出不是有效的 UTF-8。", label: "[-]");
+            }
             catch (Exception exception)
             {
-                Logger.Info(
-                    $"跳过无法解密的记录“{recordName}”：{exception.Message}",
-                    label: "[-]"
-                );
+                Logger.Info($"{recordType}跳过（{route}）｜记录处理｜发生 {exception.GetType().Name}。", label: "[-]");
             }
         }
 
